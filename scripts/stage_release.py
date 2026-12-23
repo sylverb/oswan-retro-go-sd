@@ -156,7 +156,7 @@ def build_release_notes(
         "```",
     ]
     if project_kind == "core":
-        lines.append(f"- Test ROMs: `/roms/{core_name}/`")
+        lines.append(f"- Test ROMs: `/roms/wswan/`")
     else:
         stem = Path(packed_name).stem
         lines.append(f"- Optional cover: `/covers/homebrew/{stem}.img`")

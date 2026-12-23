@@ -619,11 +619,51 @@ void odroid_overlay_alert(const char *text) { (void)text; }
 uint8_t *odroid_overlay_cache_file_in_flash(const char *file_path, uint32_t *file_size_p,
                                             bool byte_swap)
 {
-    (void)file_path;
+    FILE *f;
+    long sz;
+    uint8_t *buf;
+    size_t n;
+
     (void)byte_swap;
     if (file_size_p)
         *file_size_p = 0;
-    return NULL;
+    if (!file_path || !file_path[0])
+        return NULL;
+
+    f = fopen(file_path, "rb");
+    if (!f)
+        return NULL;
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return NULL;
+    }
+    sz = ftell(f);
+    if (sz <= 0) {
+        fclose(f);
+        return NULL;
+    }
+    rewind(f);
+    buf = (uint8_t *)malloc((size_t)sz);
+    if (!buf) {
+        fclose(f);
+        return NULL;
+    }
+    n = fread(buf, 1, (size_t)sz, f);
+    fclose(f);
+    if (n != (size_t)sz) {
+        free(buf);
+        return NULL;
+    }
+    if (file_size_p)
+        *file_size_p = (uint32_t)sz;
+    return buf;
+}
+
+uint8_t *odroid_overlay_cache_file_in_flash_cancellable(const char *file_path,
+                                                        uint32_t *file_size_p,
+                                                        bool byte_swap)
+{
+    return odroid_overlay_cache_file_in_flash(file_path, file_size_p, byte_swap);
 }
 
 size_t odroid_overlay_cache_file_in_ram(const char *file_path, uint8_t *dest_address)
@@ -836,6 +876,28 @@ void wdog_refresh(void)
     host_maybe_quit();
 }
 
+bool lcd_sleep_while_swap_pending(void)
+{
+    return false;
+}
+
+static odroid_display_scaling_t host_scaling = ODROID_DISPLAY_SCALING_FIT;
+static odroid_display_filter_t host_filter = ODROID_DISPLAY_FILTER_OFF;
+
+odroid_display_scaling_t odroid_display_get_scaling_mode(void) { return host_scaling; }
+void odroid_display_set_scaling_mode(odroid_display_scaling_t mode) { host_scaling = mode; }
+odroid_display_filter_t odroid_display_get_filter_mode(void) { return host_filter; }
+void odroid_display_set_filter_mode(odroid_display_filter_t mode) { host_filter = mode; }
+
+static rg_app_desc_t host_app_desc = {
+    .speedupEnabled = SPEEDUP_1x,
+};
+
+rg_app_desc_t *odroid_system_get_app(void)
+{
+    return &host_app_desc;
+}
+
 void Error_Handler(void) { abort(); }
 void BSOD(BSOD_t fault, uint32_t pc, uint32_t lr)
 {
@@ -844,5 +906,6 @@ void BSOD(BSOD_t fault, uint32_t pc, uint32_t lr)
 }
 void boot_magic_set(uint32_t magic) { (void)magic; }
 void SystemClock_Config(uint8_t new_oc_level) { (void)new_oc_level; }
+uint8_t odroid_settings_cpu_oc_level_get(void) { return 0; }
 void uptime_inc(void) {}
 uint32_t uptime_get(void) { return host_platform_ticks_ms(); }

@@ -1,414 +1,253 @@
 /*
- * Retro-Go SD template — minimal skeleton for a CORE or a GWHB homebrew.
+ * WonderSwan / WonderSwan Color (oswan) — standalone Retro-Go SD dynamic core.
  *
- * Select the kind at build time:
- *   make PROJECT_KIND=core      (default)  → ROM loader + cheat hooks + footer logos
- *   make PROJECT_KIND=homebrew             → no ROM load; ACTIVE_FILE is this .bin
- *
- * Shows path/size (cores) or the GWHB name (homebrews) and which buttons are held.
- * Holding a gameplay button plays a square-wave beep (audio path demo).
- * Save/load/screenshot hooks are stubs — fill them when you plug in real logic.
- *
- * Also demonstrates:
- *   - Pause-menu game options via odroid_dialog_choice_t
- *   - Per-core string tables with gw_i18n() (firmware language)
- *   - Cheat Codes entry (cores only: pack --cheat-ext + cheat_update_cb)
- *   - Optional shutdown / sleep-wake / SRAM-save hooks
- *
- * Entry (run_dynamic_core / run_gwhb_homebrew):
+ * Entry (run_dynamic_core):
  *   void app_main(uint8_t load_state, uint8_t start_paused, int8_t save_slot)
+ *
+ * Hot CPU / PPU / APU .text lives in ITCM (oswan_core.ld).
+ * IRAM + IO use DTCM (ws_mem.c); MemDummy and cart SRAM stay in RAM_EMU.
  */
 
-#include <stdint.h>
-#include <stdbool.h>
-#include <string.h>
-#include <stdio.h>
+#include <odroid_system.h>
 
-#include "common.h"
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
 #include "gw_lcd.h"
-#include "gw_audio.h"
+#include "gw_buttons.h"
 #include "rom_manager.h"
-#include "odroid_system.h"
-#include "appid.h"
-#include "odroid_overlay.h"
-#include "odroid_settings.h"
+#include "common.h"
 #include "gw_malloc.h"
+#include "rg_storage.h"
+#include "odroid_overlay.h"
+#include "appid.h"
+#include "bilinear.h"
+#include "odroid_settings.h"
+#include "main.h"
 
 #ifndef HOST_BUILD
 #include "gw_core_bridge.h"
-#include "gw_core_i18n.h"
 #else
 #include "host_compat.h"
-#include "gw_core_i18n.h"
 #endif
 
-#if defined(PROJECT_KIND_HOMEBREW)
-#define APP_ID  APPID_HOMEBREW
-#elif defined(PROJECT_KIND_CORE)
-#define APP_ID  APPID_CORE
-#else
-#error "Build with PROJECT_KIND=core or PROJECT_KIND=homebrew"
-#endif
+#include "ws_mem.h"
 
-#define FPS          60
-#define SAMPLE_RATE  16000
-#define AUDIO_LENGTH (SAMPLE_RATE / FPS)
+/* oswan entry points — forward-declared to avoid pulling WS.h into the front-end. */
+void WsInit(void);
+void WsReset(void);
+uint32_t WsRun(void);
+extern uint16_t FrameBuffer[240 * 144];
+int ws_create_from_flash(const uint8_t *data, uint32_t size);
 
-#ifndef MAX_CHEAT_CODES
-#define MAX_CHEAT_CODES 13
-#endif
+#define WS_SND_RNGSIZE (8 * 512)
+extern int16_t sndbuffer[2][WS_SND_RNGSIZE];
+extern int32_t rBuf, wBuf;
+extern int ws_render_enabled;
 
-#if defined(PROJECT_KIND_CORE)
-static const uint8_t *rom_data;
-static uint32_t rom_size;
-static bool rom_in_ram;
-static int cheats_on; /* count of enabled cheat slots */
-#endif
+extern uint32_t WsSaveStateToFile(FILE *fp);
+extern uint32_t WsLoadStateFromFile(FILE *fp);
 
-static uint32_t frame;
-static odroid_gamepad_state_t pad; /* last read — used by blit() / audio */
-static uint32_t audio_phase;       /* 16.16 phase for square-wave demo */
+char gameName[512];
 
-/* Pause-menu demo option (persisted per app id via settings). */
-static int beep_enabled = 1;
-static char beep_value[8];
+void graphics_paint(void) { }
 
-static void blit(void);
+void Sound_APU_Start(void) { }
+void Sound_APU_End(void)   { }
+void Sound_APUClose(void)  { }
+void Pause_Sound(void)     { }
 
-/* --- i18n tables (English required; others optional) ---------------------- */
+#define WIDTH       320
+#define WS_WIDTH    (224)
+#define WS_HEIGHT   (144)
+#define WS_STRIDE   (240)
+#define WS_XOFF     (8)
+#define WS_FPS      (75)
 
-static const gw_i18n_entry_t i18n_title[] = {
-#if defined(PROJECT_KIND_HOMEBREW)
-    { "en", "Example homebrew (GWHB)" },
-    { "fr", "Homebrew exemple (GWHB)" },
-    { "es", "Homebrew de ejemplo (GWHB)" },
-    { "de", "Beispiel-Homebrew (GWHB)" },
-#else
-    { "en", "Example core" },
-    { "fr", "Core exemple" },
-    { "es", "Núcleo de ejemplo" },
-    { "de", "Beispiel-Core" },
-#endif
-    GW_I18N_END
-};
+#define WS_SAMPLE_RATE         (44100)
+#define WS_AUDIO_BUFFER_LENGTH (WS_SAMPLE_RATE / WS_FPS)
 
-static const gw_i18n_entry_t i18n_hold_beep[] = {
-    { "en", "Hold a button for a beep:" },
-    { "fr", "Maintenir un bouton pour un bip :" },
-    { "es", "Mantén un botón para un pitido:" },
-    { "de", "Taste halten für Piepton:" },
-    GW_I18N_END
-};
+static odroid_video_frame_t video_frame = {WS_WIDTH, WS_HEIGHT, WS_STRIDE * 2, 2, 0xFF, -1, NULL, NULL, 0, {}};
 
-static const gw_i18n_entry_t i18n_beep[] = {
-    { "en", "Button beep" },
-    { "fr", "Bip boutons" },
-    { "es", "Pitido" },
-    { "de", "Tasten-Piep" },
-    GW_I18N_END
-};
-
-static const gw_i18n_entry_t i18n_on[] = {
-    { "en", "ON" },
-    { "fr", "OUI" },
-    { "es", "SÍ" },
-    { "de", "AN" },
-    GW_I18N_END
-};
-
-static const gw_i18n_entry_t i18n_off[] = {
-    { "en", "OFF" },
-    { "fr", "NON" },
-    { "es", "NO" },
-    { "de", "AUS" },
-    GW_I18N_END
-};
-
-#if defined(PROJECT_KIND_CORE) && CHEAT_CODES == 1
-static const gw_i18n_entry_t i18n_cheats[] = {
-    { "en", "Cheats on" },
-    { "fr", "Cheats actifs" },
-    { "es", "Trampas activas" },
-    { "de", "Cheats an" },
-    GW_I18N_END
-};
-#endif
-
-static void beep_value_sync(void)
+uint32_t WsInputGetState(void)
 {
-    strncpy(beep_value,
-            beep_enabled ? gw_i18n(i18n_on) : gw_i18n(i18n_off),
-            sizeof(beep_value) - 1);
-    beep_value[sizeof(beep_value) - 1] = '\0';
+    odroid_gamepad_state_t joystick;
+    odroid_input_read_gamepad(&joystick);
+    uint32_t s = 0;
+    if (joystick.values[ODROID_INPUT_UP])     s |= 0x0010;
+    if (joystick.values[ODROID_INPUT_RIGHT])  s |= 0x0020;
+    if (joystick.values[ODROID_INPUT_DOWN])   s |= 0x0040;
+    if (joystick.values[ODROID_INPUT_LEFT])   s |= 0x0080;
+    if (joystick.values[ODROID_INPUT_A])      s |= 0x0400;
+    if (joystick.values[ODROID_INPUT_B])      s |= 0x0800;
+    if (joystick.values[ODROID_INPUT_START] ||
+        joystick.values[ODROID_INPUT_X])      s |= 0x0200;
+    if (joystick.values[ODROID_INPUT_SELECT] ||
+        joystick.values[ODROID_INPUT_Y])      s |= 0x0100;
+    return s;
 }
 
-static bool beep_update_cb(odroid_dialog_choice_t *option,
-                           odroid_dialog_event_t event, uint32_t repeat)
-{
-    (void)repeat;
-    if (event == ODROID_DIALOG_PREV || event == ODROID_DIALOG_NEXT) {
-        beep_enabled = !beep_enabled;
-        odroid_settings_app_int32_set("beep", beep_enabled);
-    }
-    beep_value_sync();
-    strcpy(option->value, beep_value);
-    return event == ODROID_DIALOG_ENTER;
-}
-
-/* Hz per button — first match wins (A over B over D-pad…). */
-static uint16_t tone_hz(void)
-{
-    if (!beep_enabled)
-        return 0;
-    if (pad.values[ODROID_INPUT_A])     return 440;  /* A4 */
-    if (pad.values[ODROID_INPUT_B])     return 523;  /* C5 */
-#if defined(PROJECT_KIND_CORE)
-    if (pad.values[ODROID_INPUT_X])     return 659;  /* E5  (START) */
-    if (pad.values[ODROID_INPUT_Y])     return 784;  /* G5  (SELECT) */
-#endif
-    if (pad.values[ODROID_INPUT_UP])    return 330;
-    if (pad.values[ODROID_INPUT_DOWN])  return 294;
-    if (pad.values[ODROID_INPUT_LEFT])  return 262;
-    if (pad.values[ODROID_INPUT_RIGHT]) return 349;
-    return 0;
-}
-
-#if defined(PROJECT_KIND_CORE)
-/* --- ROM: RAM if it fits, else QSPI flash (same policy as other cores) --- */
-
-static bool load_rom(void)
-{
-    uint32_t size;
-    uint8_t *dest;
-
-    if (!ACTIVE_FILE || !ACTIVE_FILE->path[0]) {
-        printf("example: no ACTIVE_FILE\n");
-        return false;
-    }
-
-    size = ACTIVE_FILE->size;
-
-    if (size > 0 && size <= ram_get_free_size()) {
-        dest = ram_malloc(size);
-        if (!dest)
-            return false;
-        if (odroid_overlay_cache_file_in_ram(ACTIVE_FILE->path, dest) != size)
-            return false;
-        rom_data = dest;
-        rom_in_ram = true;
-    } else {
-        dest = odroid_overlay_cache_file_in_flash(ACTIVE_FILE->path, &size, false);
-        if (!dest || size == 0)
-            return false;
-        rom_data = dest;
-        rom_in_ram = false;
-    }
-
-    rom_size = size;
-    printf("example: ROM %lu bytes in %s @ %p\n",
-           (unsigned long)size, rom_in_ram ? "RAM" : "FLASH", (void *)dest);
-    return true;
-}
-#endif
-
-/* --- System callbacks ----------------------------------------------------- */
-
-static bool LoadState(const char *savePathName)
-{
-    (void)savePathName;
-    /* TODO: fopen(savePathName, "rb"), read your snapshot, apply it.
-     * Return true on success so the pause menu can confirm the load. */
-    return false;
-}
+static void blit_emulator(void);
 
 static bool SaveState(const char *savePathName)
 {
-    (void)savePathName;
-    /* TODO: serialize state into a buffer, fwrite to savePathName.
-     * Return true on success. */
-    return false;
+    FILE *file = fopen(savePathName, "wb");
+    if (file == NULL)
+        return false;
+    uint32_t err = WsSaveStateToFile(file);
+    fclose(file);
+    return err == 0;
+}
+
+static bool LoadState(const char *savePathName)
+{
+    FILE *file = fopen(savePathName, "rb");
+    if (file == NULL)
+        return false;
+    uint32_t err = WsLoadStateFromFile(file);
+    fclose(file);
+    if (err == 0)
+        lcd_clear_active_buffer();
+    return err == 0;
 }
 
 static void *Screenshot(void)
 {
-    /* TODO: wait for vblank, redraw one clean frame into the active LCD
-     * buffer (no HUD if you prefer), then return lcd_get_active_buffer().
-     * The firmware copies that RGB565 bitmap to the screenshot file. */
     lcd_wait_for_vblank();
-    blit();
+    lcd_clear_active_buffer();
+    blit_emulator();
     return lcd_get_active_buffer();
 }
 
-static void Shutdown(void)
+void ws_pcm_submit(void)
 {
-    /* Called on power-off from the pause menu. Flush config / open files. */
-    odroid_settings_app_int32_set("beep", beep_enabled);
+    int16_t *dst = audio_get_active_buffer();
+    uint16_t dst_len = audio_get_buffer_length();
+    if (common_emu_sound_loop_is_muted()) {
+        return;
+    }
+    int32_t factor = common_emu_sound_get_volume();
+    int32_t avail = wBuf - rBuf;
+    if (avail < 0) avail += WS_SND_RNGSIZE;
+    if (avail < 1) {
+        for (int i = 0; i < dst_len; i++) dst[i] = 0;
+        return;
+    }
+    uint32_t step = ((uint32_t)avail << 16) / dst_len;
+    if (step == 0) step = 1;
+    uint32_t pos = 0;
+    for (int i = 0; i < dst_len; i++) {
+        uint32_t whole = pos >> 16;
+        uint32_t frac  = pos & 0xFFFF;
+        int32_t i0 = rBuf + (int32_t)whole;
+        if (i0 >= WS_SND_RNGSIZE) i0 -= WS_SND_RNGSIZE;
+        int32_t i1 = i0 + 1;
+        if (i1 >= WS_SND_RNGSIZE) i1 -= WS_SND_RNGSIZE;
+        int32_t s0 = (sndbuffer[0][i0] + sndbuffer[1][i0]) >> 1;
+        int32_t s1 = (sndbuffer[0][i1] + sndbuffer[1][i1]) >> 1;
+        int32_t s  = s0 + (((s1 - s0) * (int32_t)frac) >> 16);
+        dst[i] = (int16_t)((s * factor) >> 8);
+        pos += step;
+    }
+    rBuf += avail;
+    if (rBuf >= WS_SND_RNGSIZE) rBuf -= WS_SND_RNGSIZE;
 }
 
-static void SleepWake(void)
+#ifndef HOST_BUILD
+__attribute__((optimize("unroll-loops")))
+#endif
+static inline void screen_blit_nn(int32_t dest_width, int32_t dest_height)
 {
-    /* After deep sleep the firmware restores clocks; re-arm SAI/DMA at the
-     * sample rate so audio does not stay silent or at the wrong pitch. */
-    odroid_audio_init(SAMPLE_RATE);
-    audio_clear_buffers();
-    audio_start_playing(AUDIO_LENGTH);
-}
+    int w1 = WS_WIDTH;
+    int h1 = WS_HEIGHT;
+    int w2 = dest_width;
+    int h2 = dest_height;
 
-static void SramSave(void)
-{
-    /* TODO (cores): write battery-backed cart RAM (ODROID_PATH_SAVE_SRAM)
-     * when dirty. Called on pause / power paths. Homebrews may ignore. */
-}
+    int x_ratio = (int)((w1 << 16) / w2) + 1;
+    int y_ratio = (int)((h1 << 16) / h2) + 1;
+    int hpad = (320 - dest_width) / 2;
+    int wpad = (240 - dest_height) / 2;
 
-#if defined(PROJECT_KIND_CORE) && CHEAT_CODES == 1
-/* Re-apply enabled codes whenever the user confirms the Cheats submenu.
- * Real cores parse ACTIVE_FILE->cheat_codes[i] into the emulator; here we
- * only count how many slots are on so the HUD can show it. */
-static void update_cheats(void)
-{
-    int n = 0;
+    uint16_t *dest = lcd_get_active_buffer();
 
-    if (ACTIVE_FILE) {
-        int i;
-        for (i = 0; i < MAX_CHEAT_CODES && i < ACTIVE_FILE->cheat_count; i++) {
-            if (odroid_settings_ActiveGameGenieCodes_is_enabled(ACTIVE_FILE->path, i))
-                n++;
+    for (int i = 0; i < h2; i++) {
+        int y2 = (i * y_ratio) >> 16;
+        const uint16_t *src = &FrameBuffer[(y2 * WS_STRIDE) + WS_XOFF];
+        uint16_t *drow = &dest[((i + wpad) * WIDTH) + hpad];
+        for (int j = 0; j < w2; j++) {
+            drow[j] = src[(j * x_ratio) >> 16];
         }
     }
-    cheats_on = n;
-    printf("example: %d cheat slot(s) enabled\n", n);
 }
-#endif
 
-/* --- Input: after common_emu_input_loop (MENU/VOLUME stay with firmware) -- */
-
-static void input_read(const odroid_gamepad_state_t *joy)
+/* Native 224×144 centred — no scaling math. */
+static void screen_blit_native(void)
 {
-    /* TODO: map joy->values[ODROID_INPUT_*] into your console's joypad
-     * register (see firmware cores for typical patterns). */
-    pad = *joy;
+    int hpad = (320 - WS_WIDTH) / 2;
+    int wpad = (240 - WS_HEIGHT) / 2;
+    uint16_t *dest = lcd_get_active_buffer();
+
+    for (int y = 0; y < WS_HEIGHT; y++) {
+        const uint16_t *src = &FrameBuffer[(y * WS_STRIDE) + WS_XOFF];
+        uint16_t *drow = &dest[((y + wpad) * WIDTH) + hpad];
+        memcpy(drow, src, WS_WIDTH * sizeof(uint16_t));
+    }
 }
 
-/* --- Video ---------------------------------------------------------------- */
+static void blit_emulator(void)
+{
+    lcd_sleep_while_swap_pending();
+
+    odroid_display_scaling_t scaling = odroid_display_get_scaling_mode();
+
+    switch (scaling) {
+    case ODROID_DISPLAY_SCALING_OFF:
+        lcd_clear_active_buffer();
+        screen_blit_native();
+        break;
+    case ODROID_DISPLAY_SCALING_FIT: {
+        int fit_h = (WS_HEIGHT * 320 + WS_WIDTH / 2) / WS_WIDTH;
+        lcd_clear_active_buffer();
+        screen_blit_nn(320, fit_h);
+        break;
+    }
+    case ODROID_DISPLAY_SCALING_FULL:
+    case ODROID_DISPLAY_SCALING_CUSTOM:
+    default:
+        screen_blit_nn(320, 240);
+        break;
+    }
+}
 
 static void blit(void)
 {
-    uint16_t *fb = lcd_get_active_buffer();
-    char line[80];
-    int y = 8;
-
-    memset(fb, 0, WIDTH * HEIGHT * sizeof(uint16_t));
-
-    odroid_overlay_draw_text(8, y, 0, gw_i18n(i18n_title), 0xFFFF, 0x0000);
-    y += 20;
-
-    {
-        const char *name = (ACTIVE_FILE && ACTIVE_FILE->name[0])
-                               ? ACTIVE_FILE->name
-#if defined(PROJECT_KIND_HOMEBREW)
-                               : "(no file)";
-#else
-                               : "(no rom)";
-#endif
-        snprintf(line, sizeof(line), "%.70s", name);
-        odroid_overlay_draw_text(8, y, 0, line, 0xFFFF, 0x0000);
-        y += 16;
-    }
-
-#if defined(PROJECT_KIND_CORE)
-    snprintf(line, sizeof(line), "%lu bytes  %s",
-             (unsigned long)rom_size, rom_in_ram ? "RAM" : "FLASH");
-    odroid_overlay_draw_text(8, y, 0, line, 0xFFFF, 0x0000);
-    y += 16;
-#endif
-
-    snprintf(line, sizeof(line), "frame %lu", (unsigned long)frame);
-    odroid_overlay_draw_text(8, y, 0, line, 0xFFFF, 0x0000);
-    y += 16;
-
-#if defined(PROJECT_KIND_CORE) && CHEAT_CODES == 1
-    snprintf(line, sizeof(line), "%s: %d", gw_i18n(i18n_cheats), cheats_on);
-    odroid_overlay_draw_text(8, y, 0, line, 0xFFFF, 0x0000);
-    y += 16;
-#endif
-
-    y += 8;
-    odroid_overlay_draw_text(8, y, 0, gw_i18n(i18n_hold_beep), 0xFFFF, 0x0000);
-    y += 16;
-
-    /* One line listing every currently pressed gameplay button. */
-    line[0] = '\0';
-    if (pad.values[ODROID_INPUT_UP])     strcat(line, "UP ");
-    if (pad.values[ODROID_INPUT_DOWN])   strcat(line, "DOWN ");
-    if (pad.values[ODROID_INPUT_LEFT])   strcat(line, "LEFT ");
-    if (pad.values[ODROID_INPUT_RIGHT])  strcat(line, "RIGHT ");
-    if (pad.values[ODROID_INPUT_A])      strcat(line, "A ");
-    if (pad.values[ODROID_INPUT_B])      strcat(line, "B ");
-#if defined(PROJECT_KIND_CORE)
-    if (pad.values[ODROID_INPUT_X])      strcat(line, "START ");
-    if (pad.values[ODROID_INPUT_Y])      strcat(line, "SELECT ");
-    if (pad.values[ODROID_INPUT_START])  strcat(line, "GAME ");
-    if (pad.values[ODROID_INPUT_SELECT]) strcat(line, "TIME ");
-#endif
-    if (line[0] == '\0')
-        strcpy(line, "(none)");
-    odroid_overlay_draw_text(8, y, 0, line, 0xFFFF, 0x0000);
-
-    /* Volume/brightness/turbo/… HUD drawn by the firmware — must run after
-     * painting, or a full-framebuffer clear hides it and PAUSE+UP/DOWN
-     * look broken. */
+    blit_emulator();
     common_ingame_overlay();
 }
 
-/* Fill one DMA half-buffer: silence, or a mono square wave at tone_hz.
- * Real cores write emulator PCM here the same way. */
-static void submit_audio(void)
+static size_t ws_getromdata(unsigned char **data)
 {
-    int16_t *buf;
-    uint16_t len;
-    uint16_t hz;
-    uint32_t step;
-    int32_t vol;
-    uint16_t i;
-
-    if (common_emu_sound_loop_is_muted())
-        return;
-
-    buf = audio_get_active_buffer();
-    len = audio_get_buffer_length();
-    if (!buf || !len)
-        return;
-
-    hz = tone_hz();
-    if (hz == 0) {
-        memset(buf, 0, len * sizeof(int16_t));
-        return;
+    uint32_t size = 0;
+    /* B cancels "Caching game…" and hot-boots the launcher.
+     * Bridge falls back to the non-cancellable slot on old firmware. */
+    const unsigned char *src = odroid_overlay_cache_file_in_flash_cancellable(
+        ACTIVE_FILE->path, &size, false);
+    if (src == NULL || size == 0) {
+        *data = NULL;
+        return 0;
     }
-
-    /* 16.16 fixed phase so the wave continues cleanly across frames. */
-    step = ((uint32_t)hz << 16) / SAMPLE_RATE;
-    vol = common_emu_sound_get_volume(); /* 0..255 from the volume menu */
-
-    for (i = 0; i < len; i++) {
-        int16_t sample = (audio_phase & 0x8000u) ? 8000 : -8000;
-        buf[i] = (int16_t)((sample * vol) / 255);
-        audio_phase = (audio_phase + step) & 0xffffu;
-    }
+    *data = (unsigned char *)src;
+    return size;
 }
-
-/* --- Main ----------------------------------------------------------------- */
 
 void app_main(uint8_t load_state, uint8_t start_paused, int8_t save_slot)
 {
+    uint32_t rom_length = 0;
+    unsigned char *rom_ptr = NULL;
     odroid_gamepad_state_t joystick;
-    odroid_dialog_choice_t options[2];
-
-    gw_core_bridge_init();
-    memset(&pad, 0, sizeof(pad));
-    audio_phase = 0;
-#if defined(PROJECT_KIND_CORE)
-    cheats_on = 0;
-#endif
+    odroid_dialog_choice_t options[] = {
+        ODROID_DIALOG_CHOICE_LAST
+    };
 
     if (start_paused) {
         common_emu_state.pause_after_frames = 2;
@@ -416,72 +255,78 @@ void app_main(uint8_t load_state, uint8_t start_paused, int8_t save_slot)
     } else {
         common_emu_state.pause_after_frames = 0;
     }
-    common_emu_state.frame_time_10us = (uint16_t)(100000 / FPS + 0.5f);
-    lcd_set_refresh_rate(FPS);
+    common_emu_state.frame_time_10us = (uint16_t)(100000 / WS_FPS + 0.5f);
+    lcd_set_refresh_rate(WS_FPS);
 
-    odroid_system_init(APP_ID, SAMPLE_RATE);
-    odroid_system_emu_init(&LoadState, &SaveState, &Screenshot,
-                           &Shutdown, &SleepWake, &SramSave,
-#if defined(PROJECT_KIND_CORE) && CHEAT_CODES == 1
-                           &update_cheats
-#else
-                           NULL
-#endif
-                           );
+    video_frame.buffer = FrameBuffer;
 
-    /* App-scoped settings need odroid_system_init (sets current app id). */
-    beep_enabled = odroid_settings_app_int32_get("beep", 1) ? 1 : 0;
-    beep_value_sync();
+    /* Honour the user's OC setting (firmware common_emu_auto_oc(0) floor). */
+    SystemClock_Config(odroid_settings_cpu_oc_level_get());
 
-    /* Game options appear under the pause menu. Labels are looked up once
-     * at start — reopen the menu after a language change to refresh. */
-    options[0].id = 100;
-    options[0].label = gw_i18n(i18n_beep);
-    options[0].value = beep_value;
-    options[0].enabled = 1;
-    options[0].update_cb = &beep_update_cb;
-    options[1] = (odroid_dialog_choice_t)ODROID_DIALOG_CHOICE_LAST;
-
-    audio_start_playing(AUDIO_LENGTH);
-
-#if defined(PROJECT_KIND_CORE)
-    if (!load_rom()) {
-        rom_data = NULL;
-        rom_size = 0;
+    ws_mem_init();
+    if (IRAM == NULL) {
+        printf("ws: DTCM IRAM alloc failed\n");
+        return;
     }
 
-#if CHEAT_CODES == 1
-    /* Apply any slots already enabled for this ROM (resume / prior session). */
-    update_cheats();
-#endif
-#endif
+    odroid_system_init(APPID_CORE, WS_SAMPLE_RATE);
+    odroid_system_emu_init(&LoadState, &SaveState, &Screenshot, NULL, NULL, NULL, NULL);
+
+    if (odroid_display_get_scaling_mode() == ODROID_DISPLAY_SCALING_OFF)
+        odroid_display_set_scaling_mode(ODROID_DISPLAY_SCALING_FIT);
+
+    audio_start_playing(WS_AUDIO_BUFFER_LENGTH);
+
+    WsInit();
+
+    rom_length = ws_getromdata(&rom_ptr);
+    if (rom_ptr == NULL || rom_length == 0) {
+        printf("ws: ROM cache failed or cancelled\n");
+        return;
+    }
+    ws_create_from_flash(rom_ptr, (uint32_t)rom_length);
+    WsReset();
 
     if (load_state) {
-        /* When LoadState is implemented, this applies the chosen slot. */
         odroid_system_emu_load_state(save_slot);
     } else {
         lcd_clear_buffers();
     }
 
-    while (1) {
+    while (1)
+    {
         wdog_refresh();
 
-        bool draw_frame = common_emu_frame_loop();
+        bool drawFrame = common_emu_frame_loop();
+
+        static int ws_skipped_run = 0;
+        if (drawFrame) {
+            ws_skipped_run = 0;
+        } else if (++ws_skipped_run >= 6) {
+            drawFrame = true;
+            ws_skipped_run = 0;
+        }
 
         odroid_input_read_gamepad(&joystick);
         common_emu_input_loop(&joystick, options, &blit);
         common_emu_input_loop_handle_turbo(&joystick);
 
-        input_read(&joystick);
+        ws_render_enabled = drawFrame;
+        WsRun();
 
-        frame++;
-
-        if (draw_frame) {
+        if (drawFrame) {
             blit();
             lcd_swap();
         }
 
-        submit_audio();
-        common_emu_sound_sync(false);
+        ws_pcm_submit();
+
+        if (odroid_system_get_app()->speedupEnabled == SPEEDUP_1x) {
+            static uint32_t ws_last_dma = 0;
+            if (ws_last_dma == 0) ws_last_dma = dma_counter;
+            while (dma_counter == ws_last_dma)
+                cpumon_sleep();
+            ws_last_dma = dma_counter;
+        }
     }
 }
